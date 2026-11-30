@@ -1582,6 +1582,11 @@ const CATS = [
   {id:'event', label:'Spécial événement', sub:'Bientôt disponible', accent:'--event', icon:`<span>🎁</span>`, size:'event'},
 ];
 
+// Le calendrier de l'avent est traité comme un article normal du panier
+// (même logique que les autres articles achetables) : on l'ajoute au panier,
+// et c'est le checkout qui débloque le calendrier une fois le paiement validé.
+const ADVENT_ITEM = { name: "Calendrier de l'avent", price: 10000, image: null };
+
 /* ---------------- CONFIG ---------------- */
 // Remplace cette URL par le webhook du salon Discord où tu veux recevoir les alertes de commande.
 // Discord -> Paramètres du salon -> Intégrations -> Webhooks -> Nouveau webhook -> Copier l'URL
@@ -1782,7 +1787,14 @@ function renderBento(){
   `).join('');
 
   bento.querySelectorAll('.tile').forEach(t=>{
-    t.addEventListener('click', ()=> (t.dataset.cat === 'advent' && window.openAdvent) ? window.openAdvent() : openCategory(t.dataset.cat));
+    t.addEventListener('click', ()=>{
+      if(t.dataset.cat === 'advent'){
+        addToCart('advent', ADVENT_ITEM);
+        bumpTile(t);
+        return;
+      }
+      openCategory(t.dataset.cat);
+    });
   });
 }
 
@@ -1872,7 +1884,8 @@ itemOverlay.addEventListener('click', (e)=>{ if(e.target === itemOverlay) closeI
 function addToCart(catId, item){
   const key = catId + '|' + item.name;
   if(cart.has(key)){
-    cart.get(key).qty++;
+    // Le calendrier de l'avent ne peut être acheté qu'en un seul exemplaire.
+    if(catId !== 'advent') cart.get(key).qty++;
   } else {
     cart.set(key, {catId, name:item.name, price:item.price, qty:1, image:item.image||null});
   }
@@ -1883,6 +1896,7 @@ function addToCart(catId, item){
 function changeQty(key, delta){
   const it = cart.get(key);
   if(!it) return;
+  if(it.catId === 'advent' && delta > 0) return; // un seul calendrier possible
   it.qty += delta;
   if(it.qty <= 0) cart.delete(key);
   updateCartUI();
@@ -1904,6 +1918,12 @@ function bumpCard(key){
   card.style.transition = 'transform .08s ease';
   card.style.transform = 'scale(.95)';
   requestAnimationFrame(()=> requestAnimationFrame(()=>{ card.style.transition=''; card.style.transform=''; }));
+}
+
+function bumpTile(el){
+  el.style.transition = 'transform .08s ease';
+  el.style.transform = 'scale(.95)';
+  requestAnimationFrame(()=> requestAnimationFrame(()=>{ el.style.transition=''; el.style.transform=''; }));
 }
 
 function refreshCardStates(){
@@ -1997,6 +2017,8 @@ async function checkout(){
 
   const total = cartTotalCoins();
   const itemsSnapshot = [...cart.entries()].map(([key,it])=>({...it}));
+  const adventKey = 'advent|' + ADVENT_ITEM.name;
+  const hasAdvent = cart.has(adventKey);
 
   btn.disabled = true;
   const originalLabel = btn.textContent;
@@ -2005,14 +2027,21 @@ async function checkout(){
   try{
     const ref = db.collection('shopCodes').doc(CURRENT_SHOP_CODE);
     const purchaseRef = ref.collection('purchases').doc();
+    const calRef = ref.collection('investments').doc('advent_calendar');
 
     // Transaction Firestore : on relit le solde au moment du paiement et on ne débite
     // que si le solde est suffisant, pour éviter tout achat au-delà du solde réel.
     // On enregistre aussi la commande dans l'historique (shopCodes/{code}/purchases)
-    // pour que l'admin puisse le consulter plus tard.
+    // pour que l'admin puisse le consulter plus tard. Si le panier contient le
+    // calendrier de l'avent, on débloque son accès (investments/advent_calendar)
+    // dans la même transaction, comme pour n'importe quel autre article.
     await db.runTransaction(async (tx)=>{
       const snap = await tx.get(ref);
       const coins = snap.exists ? (snap.data().coins||0) : 0;
+      if(hasAdvent){
+        const calSnap = await tx.get(calRef);
+        if(calSnap.exists) throw new Error('ADVENT_ALREADY_OWNED');
+      }
       if(coins < total){
         throw new Error('INSUFFICIENT_FUNDS');
       }
@@ -2023,6 +2052,9 @@ async function checkout(){
         total,
         createdAt: firebase.firestore.FieldValue.serverTimestamp()
       });
+      if(hasAdvent){
+        tx.set(calRef, { type:'advent_calendar', createdAt: firebase.firestore.FieldValue.serverTimestamp() });
+      }
     });
 
     // Paiement confirmé : on vide le panier et on prévient sur Discord
@@ -2034,11 +2066,20 @@ async function checkout(){
       console.error('Alerte Discord non envoyée :', err);
     });
 
+    // Le calendrier vient d'être débloqué : on ouvre directement sa page,
+    // exactement comme avant.
+    if(hasAdvent && window.openAdvent){
+      closeCart();
+      window.openAdvent();
+    }
+
   } catch(err){
     console.error(err);
     msg.style.color = 'var(--red)';
     if(err.message === 'INSUFFICIENT_FUNDS'){
       msg.textContent = "Solde insuffisant pour valider ce panier.";
+    } else if(err.message === 'ADVENT_ALREADY_OWNED'){
+      msg.textContent = "Tu as déjà le calendrier de l'avent — retire-le de ton panier.";
     } else if(err.code === 'permission-denied'){
       msg.textContent = "Paiement refusé (permissions Firestore) — les règles de sécurité bloquent l'écriture pour un visiteur non connecté.";
     } else {
@@ -2803,7 +2844,7 @@ updateCartUI();
     if(CURRENT_SHOP_CODE){
       clearInterval(waitCode);
       db.collection('shopCodes').doc(CURRENT_SHOP_CODE).collection('investments').onSnapshot(snap=>{
-        positions = snap.docs.map(d=>({ id:d.id, ...d.data() }));
+        positions = snap.docs.filter(d=>!d.id.startsWith('advent_')).map(d=>({ id:d.id, ...d.data() }));
         if(overlay.classList.contains('show')) renderPortfolio();
       }, err=> console.error('Bourse : erreur de chargement du portefeuille', err));
     }
@@ -2842,7 +2883,9 @@ updateCartUI();
 
 /* ---------------- CALENDRIER DE L'AVENT ---------------- */
 // Config (admin)  : Firestore crateConfigs/advent = { startAtMs, days, items:[{day,name,image}] }
-// État du joueur  : Firestore shopCodes/{code}.advent = { owned, purchasedAt, claimed:{ "1":{reward,image,at}, ... } }
+// État du joueur  : sous-collection shopCodes/{code}/investments (déjà autorisée par tes règles, comme la bourse) :
+//                   doc "advent_calendar" = calendrier acheté ; docs "advent_day_N" = case N ouverte.
+//                   Le compte joueur n'est touché que pour débiter les Coins : aucune nouvelle permission requise.
 // La case N s'ouvre à  startAtMs + (N-1) × 24 h  (heure serveur, pas l'horloge du joueur).
 (function(){
   const ADVENT_PRICE = 10000;
@@ -2894,11 +2937,11 @@ updateCartUI();
   // Décalage entre l'horloge du joueur et celle du serveur Firestore
   async function syncClock(code){
     try{
-      const ref = db.collection('shopCodes').doc(code);
+      const ref = db.collection('shopCodes').doc(code).collection('investments').doc('advent_clock');
       const t0 = Date.now();
-      await ref.set({ clockPing: firebase.firestore.FieldValue.serverTimestamp() }, { merge:true });
+      await ref.set({ t: firebase.firestore.FieldValue.serverTimestamp() });
       const snap = await ref.get({ source:'server' });
-      const ts = snap.data() && snap.data().clockPing;
+      const ts = snap.data() && snap.data().t;
       if(ts && ts.toMillis) S.offset = ts.toMillis() - (t0 + Date.now()) / 2;
     }catch(e){
       console.warn('Horloge serveur indisponible, horloge locale utilisée.', e);
@@ -3060,12 +3103,14 @@ updateCartUI();
 
       const ref = db.collection('shopCodes').doc(CURRENT_SHOP_CODE);
       const purchaseRef = ref.collection('purchases').doc();
+      const calRef = ref.collection('investments').doc('advent_calendar');
+      const dayRef = ref.collection('investments').doc('advent_day_' + n);
       await db.runTransaction(async tx => {
-        const snap = await tx.get(ref);
-        const adv = (snap.exists && snap.data().advent) || {};
-        if(!adv.owned) throw new Error('NOT_OWNED');
-        if(adv.claimed && adv.claimed[n]) throw new Error('ALREADY_OPENED');
-        tx.update(ref, { ['advent.claimed.' + n]: { reward:item.name, image:item.image || '', at: firebase.firestore.FieldValue.serverTimestamp() } });
+        const calSnap = await tx.get(calRef);
+        if(!calSnap.exists) throw new Error('NOT_OWNED');
+        const daySnap = await tx.get(dayRef);
+        if(daySnap.exists) throw new Error('ALREADY_OPENED');
+        tx.set(dayRef, { type:'advent_day', day:n, reward:item.name, image:item.image || '', createdAt: firebase.firestore.FieldValue.serverTimestamp() });
         tx.set(purchaseRef, {
           pseudo: CURRENT_PSEUDO || null,
           items: [{ name: `Calendrier de l'avent — case ${n}`, qty:1, price:0 }],
@@ -3130,16 +3175,15 @@ updateCartUI();
     try{
       const ref = db.collection('shopCodes').doc(CURRENT_SHOP_CODE);
       const purchaseRef = ref.collection('purchases').doc();
+      const calRef = ref.collection('investments').doc('advent_calendar');
       await db.runTransaction(async tx => {
         const snap = await tx.get(ref);
         const data = snap.exists ? snap.data() : {};
-        if(data.advent && data.advent.owned) throw new Error('ALREADY_OWNED');
+        const calSnap = await tx.get(calRef);
+        if(calSnap.exists) throw new Error('ALREADY_OWNED');
         if((data.coins || 0) < ADVENT_PRICE) throw new Error('INSUFFICIENT_FUNDS');
-        tx.update(ref, {
-          coins: firebase.firestore.FieldValue.increment(-ADVENT_PRICE),
-          'advent.owned': true,
-          'advent.purchasedAt': firebase.firestore.FieldValue.serverTimestamp()
-        });
+        tx.update(ref, { coins: firebase.firestore.FieldValue.increment(-ADVENT_PRICE) });
+        tx.set(calRef, { type:'advent_calendar', createdAt: firebase.firestore.FieldValue.serverTimestamp() });
         tx.set(purchaseRef, {
           pseudo: CURRENT_PSEUDO || null,
           items: [{ name:"Calendrier de l'avent", qty:1, price:ADVENT_PRICE }],
@@ -3201,11 +3245,15 @@ updateCartUI();
   function listen(code){
     stopLive();
     S.built = false;
-    S.unsub = db.collection('shopCodes').doc(code).onSnapshot(snap => {
-      const a = (snap.data() || {}).advent || {};
+    S.unsub = db.collection('shopCodes').doc(code).collection('investments').onSnapshot(snap => {
       const was = S.owned;
-      S.owned = !!a.owned;
-      S.claimed = a.claimed || {};
+      const claimed = {};
+      let owned = false;
+      snap.docs.forEach(d => {
+        if(d.id === 'advent_calendar') owned = true;
+        else if(d.id.startsWith('advent_day_')){ const x = d.data(); claimed[Number(x.day)] = { reward:x.reward, image:x.image || '' }; }
+      });
+      S.owned = owned; S.claimed = claimed;
       if(!S.built){
         S.built = true;
         renderGrid(); renderBanner();
