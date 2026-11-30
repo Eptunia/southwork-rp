@@ -198,6 +198,24 @@
   .bourse-price-down{ color:var(--red); }
   .stock-row:hover{ background:rgba(255,255,255,.03); border-radius:10px; }
   .rm-btn.edit-btn:hover{ border-color:var(--gold) !important; color:var(--gold) !important; }
+
+  /* ---------------- CALENDRIER DE L'AVENT ---------------- */
+  input[type="date"], input[type="time"]{ color-scheme:dark; }
+  .advent-row{
+    display:grid; grid-template-columns:44px 1.6fr 1.4fr; gap:8px; align-items:center; margin-top:10px;
+  }
+  .advent-row input{ padding:9px 10px; font-size:13px; }
+  .adv-day{
+    width:44px; height:38px; border-radius:10px; display:flex; align-items:center; justify-content:center;
+    background:var(--panel-2); border:1px solid var(--line); color:var(--gold-bright);
+    font-family:'Poppins',sans-serif; font-weight:800; font-size:14px;
+  }
+  .adv-preview{ margin-top:12px; font-size:12.5px; color:var(--gold-bright); line-height:1.5; }
+  .adv-hint{ margin-top:6px; font-size:12px; color:var(--dim); line-height:1.5; }
+
+  /* les panneaux s'empilent au lieu de se serrer côte à côte */
+  body{ width:100%; flex-wrap:wrap; align-items:flex-start; gap:20px; }
+  .crate-panel{ margin-top:0; }
 </style>
 </head>
 <body>
@@ -311,6 +329,33 @@
 </div>
 
 
+<!-- ---------- CALENDRIER DE L'AVENT : date, heure de déblocage et lot de chaque case ---------- -->
+<div class="panel crate-panel hidden" id="adventPanel">
+  <h1><span class="vip">Calendrier</span> de l'Avent</h1>
+  <div class="sub">Les joueurs achètent le calendrier 10 000 Coins, voient toutes les cases, puis en ouvrent une toutes les 24 h. Les lots restent cachés jusqu'à l'ouverture.</div>
+
+  <label>Date de la case 1</label>
+  <input type="date" id="advDate">
+
+  <label>Heure de déblocage (la même chaque jour)</label>
+  <input type="time" id="advTime" value="00:00">
+
+  <label>Nombre de cases</label>
+  <input type="number" id="advDays" min="1" max="31" step="1" value="24">
+
+  <div class="adv-preview" id="advPreview"></div>
+  <div class="adv-hint">La case N s'ouvre à la date de la case 1 + (N − 1) × 24 h. Un joueur qui achète en retard peut ouvrir toutes les cases déjà passées.</div>
+
+  <div class="crate-rows-head" style="grid-template-columns:44px 1.6fr 1.4fr;">
+    <span>Jour</span><span>Nom du lot</span><span>Image</span>
+  </div>
+  <div id="advRows"></div>
+
+  <button id="advSaveBtn">Enregistrer le calendrier</button>
+  <div class="msg" id="advMsg"></div>
+</div>
+
+
 <script src="https://www.gstatic.com/firebasejs/10.13.0/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.13.0/firebase-auth-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.13.0/firebase-firestore-compat.js"></script>
@@ -363,6 +408,9 @@
         const crateLine = d.crate
           ? `<div class="h-items">🎁 Caisse ouverte : lot obtenu — <strong>${d.crate.reward}</strong>${d.crate.rarity ? ` (${d.crate.rarity})` : ''}</div>`
           : '';
+        const advLine = d.advent
+          ? `<div class="h-items">📅 Calendrier de l'avent — case ${d.advent.day} : lot obtenu — <strong>${d.advent.reward}</strong></div>`
+          : '';
         return `
           <div class="history-item">
             <div class="h-top">
@@ -371,6 +419,7 @@
             </div>
             <div class="h-items">${items}</div>
             ${crateLine}
+            ${advLine}
           </div>`;
       }).join('');
     } catch(err){
@@ -851,5 +900,149 @@
     setInterval(()=> renderList(stocksLive), 4000); // rafraîchit les cours affichés
   })();
 </script>
+
+<script>
+/* ---------------- CALENDRIER DE L'AVENT (admin) ---------------- */
+// Stockage Firestore : crateConfigs/advent = { startAtMs, startDate, startTime, days, items:[{day,name,image}] }
+// Lu par vip-shop.html. (Dans crateConfigs pour réutiliser les règles Firestore déjà en place.)
+(function(){
+  const $ = id => document.getElementById(id);
+  const panel = $('adventPanel'), dateEl = $('advDate'), timeEl = $('advTime'), daysEl = $('advDays');
+  const rowsEl = $('advRows'), prevEl = $('advPreview'), saveBtn = $('advSaveBtn'), msgEl = $('advMsg');
+  const DAY_MS = 86400000;
+  const DOC = () => db.collection('crateConfigs').doc('advent');
+  let store = {};   // day -> {name, image}  (garde les saisies quand on change le nombre de cases)
+
+  const esc = s => String(s==null ? '' : s).replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;');
+  const daysCount = () => Math.min(31, Math.max(1, parseInt(daysEl.value, 10) || 24));
+
+  function startMs(){
+    if(!dateEl.value || !timeEl.value) return null;
+    const ms = new Date(`${dateEl.value}T${timeEl.value}:00`).getTime();
+    return isNaN(ms) ? null : ms;
+  }
+  function updatePreview(){
+    const s = startMs();
+    if(s === null){ prevEl.textContent = 'Choisis une date et une heure.'; return; }
+    const f = ms => new Date(ms).toLocaleString('fr-FR', {weekday:'short', day:'numeric', month:'short', hour:'2-digit', minute:'2-digit'});
+    const n = daysCount();
+    prevEl.textContent = `Case 1 : ${f(s)} — case ${n} : ${f(s + (n-1) * DAY_MS)}`;
+  }
+
+  function collect(){
+    rowsEl.querySelectorAll('.advent-row').forEach(r => {
+      store[Number(r.dataset.day)] = { name: r.querySelector('.a-name').value.trim(), image: r.querySelector('.c-image').value.trim() };
+    });
+  }
+
+  function addRow(day){
+    const it = store[day] || {};
+    const img = it.image || '';
+    const wrap = document.createElement('div');
+    wrap.innerHTML = `
+      <div class="advent-row" data-day="${day}">
+        <div class="adv-day">${day}</div>
+        <input type="text" class="a-name" placeholder="Ex : 50 000$" maxlength="80" value="${esc(it.name)}">
+        <div class="c-image-cell">
+          <img class="c-image-thumb ${img ? 'show' : ''}" src="${esc(img)}">
+          <input type="hidden" class="c-image" value="${esc(img)}">
+          <input type="file" class="c-image-file" accept="image/*">
+          <button type="button" class="c-image-upload-btn">${img ? 'Changer' : 'Choisir image'}</button>
+        </div>
+      </div>`;
+    const row = wrap.firstElementChild;
+    const fileInput = row.querySelector('.c-image-file');
+    const uploadBtn = row.querySelector('.c-image-upload-btn');
+    const hidden = row.querySelector('.c-image');
+    const thumb = row.querySelector('.c-image-thumb');
+
+    uploadBtn.addEventListener('click', () => fileInput.click());
+    fileInput.addEventListener('change', async () => {
+      const file = fileInput.files[0];
+      if(!file) return;
+      uploadBtn.classList.add('uploading'); uploadBtn.textContent = 'Envoi...';
+      try{
+        const url = await uploadCrateImage(file, row);   // même upload que les caisses (Storage / crateImages)
+        hidden.value = url; thumb.src = url; thumb.classList.add('show'); uploadBtn.textContent = 'Changer';
+      } catch(err){
+        console.error(err);
+        showMsg(msgEl, "Erreur d'envoi de l'image : " + err.message, false);
+        uploadBtn.textContent = hidden.value ? 'Changer' : 'Choisir image';
+      } finally {
+        uploadBtn.classList.remove('uploading'); fileInput.value = '';
+      }
+    });
+    rowsEl.appendChild(row);
+  }
+
+  function buildRows(){
+    collect();
+    rowsEl.innerHTML = '';
+    const n = daysCount();
+    for(let d=1; d<=n; d++) addRow(d);
+    updatePreview();
+  }
+
+  async function load(){
+    msgEl.className = 'msg';
+    try{
+      const snap = await DOC().get();
+      store = {};
+      if(snap.exists){
+        const c = snap.data();
+        dateEl.value = c.startDate || '';
+        timeEl.value = c.startTime || '00:00';
+        daysEl.value = c.days || 24;
+        (c.items || []).forEach(it => { store[Number(it.day)] = { name: it.name || '', image: it.image || '' }; });
+      } else {
+        dateEl.value = '2026-12-01'; timeEl.value = '00:00'; daysEl.value = 24;
+      }
+    } catch(err){
+      showMsg(msgEl, 'Erreur de chargement : ' + err.message, false);
+    }
+    rowsEl.innerHTML = '';
+    for(let d=1; d<=daysCount(); d++) addRow(d);
+    updatePreview();
+  }
+
+  daysEl.addEventListener('change', buildRows);
+  dateEl.addEventListener('input', updatePreview);
+  timeEl.addEventListener('input', updatePreview);
+
+  saveBtn.addEventListener('click', async () => {
+    if(rowsEl.querySelector('.c-image-upload-btn.uploading')){
+      showMsg(msgEl, "Attends la fin de l'envoi de l'image avant d'enregistrer.", false); return;
+    }
+    const s = startMs();
+    if(s === null){ showMsg(msgEl, 'Choisis la date et l\'heure de la case 1.', false); return; }
+    collect();
+    const n = daysCount();
+    const items = [];
+    for(let d=1; d<=n; d++){
+      const it = store[d] || {};
+      if(!it.name){ showMsg(msgEl, `Il manque le lot de la case ${d}.`, false); return; }
+      items.push({ day:d, name:it.name, image:it.image || '' });
+    }
+    saveBtn.disabled = true;
+    try{
+      await DOC().set({
+        startAtMs: s, startDate: dateEl.value, startTime: timeEl.value, days: n, items,
+        updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+      });
+      showMsg(msgEl, `Calendrier enregistré : ${n} cases, la première s'ouvre le ${new Date(s).toLocaleString('fr-FR', {day:'numeric', month:'long', hour:'2-digit', minute:'2-digit'})}.`, true);
+    } catch(err){
+      showMsg(msgEl, "Erreur lors de l'enregistrement : " + err.message, false);
+    } finally {
+      saveBtn.disabled = false;
+    }
+  });
+
+  auth.onAuthStateChanged(user => {
+    if(user){ panel.classList.remove('hidden'); load(); }
+    else panel.classList.add('hidden');
+  });
+})();
+</script>
+
 </body>
 </html>
