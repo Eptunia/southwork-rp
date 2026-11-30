@@ -1413,6 +1413,7 @@
   let CURRENT_SHOP_CODE = null;
   let CURRENT_BALANCE = 0;
   let CURRENT_PSEUDO = null;
+  let adventOwned = false; // true dès que shopCodes/{code}/investments/advent_calendar existe
 
   (function(){
     const CODE_KEY = 'sw_shop_code';
@@ -1457,6 +1458,25 @@
       }, err=>{
         console.error('Erreur de connexion au solde :', err);
       });
+    }
+
+    // Suit en direct si ce code boutique possède déjà le calendrier de l'avent,
+    // pour savoir si la tuile doit "ajouter au panier" ou "ouvrir le calendrier".
+    function listenAdventOwnership(code){
+      db.collection('shopCodes').doc(code).collection('investments').doc('advent_calendar')
+        .onSnapshot(snap=>{
+          adventOwned = snap.exists;
+          // S'il traînait encore dans le panier (ex: acheté entre-temps ailleurs),
+          // on le retire pour éviter le blocage "Tu as déjà le calendrier".
+          const key = 'advent|' + ADVENT_ITEM.name;
+          if(adventOwned && cart.has(key)){
+            cart.delete(key);
+            updateCartUI();
+          }
+          if(typeof renderBento === 'function') renderBento();
+        }, err=>{
+          console.error('Erreur de connexion au calendrier :', err);
+        });
     }
 
     // Demande le pseudo Discord au premier passage, le lie au code boutique en base,
@@ -1511,6 +1531,7 @@
       CURRENT_SHOP_CODE = code;
       shopCodeEl.textContent = code;
       listenBalance(code);
+      listenAdventOwnership(code);
       await ensurePseudo(code);
     }).catch(err=>{
       console.error(err);
@@ -1781,21 +1802,27 @@ function cartItemCount(){
 }
 
 function renderBento(){
-  bento.innerHTML = CATS.map(c=>`
+  bento.innerHTML = CATS.map(c=>{
+    const sub = (c.id === 'advent' && adventOwned) ? 'Débloqué — clique pour voir tes cases' : c.sub;
+    return `
     <button class="tile ${c.size}" data-cat="${c.id}" style="--c:var(${c.accent})">
       <div>
         <h3>${c.label}</h3>
-        <div class="cat-sub">${c.sub}</div>
+        <div class="cat-sub">${sub}</div>
       </div>
       <div class="tile-icon">${c.icon}</div>
-    </button>
-  `).join('');
+    </button>`;
+  }).join('');
 
   bento.querySelectorAll('.tile').forEach(t=>{
     t.addEventListener('click', ()=>{
       if(t.dataset.cat === 'advent'){
-        addToCart('advent', ADVENT_ITEM);
-        bumpTile(t);
+        if(adventOwned){
+          if(window.openAdvent) window.openAdvent();
+        } else {
+          addToCart('advent', ADVENT_ITEM);
+          bumpTile(t);
+        }
         return;
       }
       openCategory(t.dataset.cat);
