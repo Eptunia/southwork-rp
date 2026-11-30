@@ -1066,8 +1066,19 @@
   .door-ico{ position:absolute; z-index:2; top:8px; right:8px; width:22px; height:22px; color:var(--gold-bright); }
   .door-ico svg{ width:100%; height:100%; display:block; }
 
+  .door-preview{
+    position:absolute; inset:0; z-index:0; border-radius:14px; padding:10px;
+    display:flex; align-items:center; justify-content:center;
+    opacity:0; transition:opacity .35s ease; pointer-events:none;
+  }
+  .door-preview .door-reward{ filter:grayscale(.3); }
+  .door-preview .door-reward b{ color:rgba(255,255,255,.8); }
+  .door[data-state="preview"] .door-preview{ opacity:.4; }
+  .door[data-state="preview"] .door-front{ cursor:pointer; }
+
   .door[data-state="sealed"] .door-front{ filter:grayscale(.75) brightness(.72); }
   .door[data-state="sealed"] .door-ico{ color:#ffb4c0; }
+  .door[data-state="preview"] .door-ico{ color:#ffb4c0; }
   .door[data-state="waiting"] .door-ico{ color:var(--dim); }
   .door[data-state="ready"] .door-front{ border-color:var(--gold-bright); animation:advReady 2s ease-in-out infinite; }
   .door[data-state="ready"] .door-when{ background:var(--gold); color:#1a1200; }
@@ -3028,7 +3039,8 @@ updateCartUI();
 
   function stateOf(n){
     if(S.claimed[n]) return 'opened';
-    if(!S.owned || (S.unlocking && !S.released.has(n))) return 'sealed';
+    if(!S.owned) return 'preview';
+    if(S.unlocking && !S.released.has(n)) return 'sealed';
     return nowSrv() >= unlockAt(n) ? 'ready' : 'waiting';
   }
 
@@ -3060,6 +3072,16 @@ updateCartUI();
     el.dataset.filled = '1';
   }
 
+  // Aperçu (faible opacité) du lot du jour pour les gens qui n'ont pas encore acheté le calendrier
+  function fillPreview(el, item){
+    const host = el.querySelector('.door-preview');
+    if(!host || host.dataset.filled === '1') return;
+    if(!item || !item.name) return;
+    const color = el.style.getPropertyValue('--dc') || '#f43f5e';
+    host.innerHTML = `<span class="door-reward">${rewardHTML({ image:item.image || '', reward:item.name }, color)}<b>${esc(item.name)}</b></span>`;
+    host.dataset.filled = '1';
+  }
+
   function paint(n, animate){
     const d = S.doors.get(n);
     if(!d) return;
@@ -3068,6 +3090,9 @@ updateCartUI();
     const when = el.querySelector('.door-when'), ico = el.querySelector('.door-ico');
     if(st === 'sealed'){
       when.textContent = fmtWhen(t); ico.innerHTML = LOCK;
+    } else if(st === 'preview'){
+      when.textContent = fmtWhen(t); ico.innerHTML = LOCK;
+      fillPreview(el, itemFor(n));
     } else if(st === 'waiting'){
       const left = t - nowSrv();
       when.textContent = left < DAY_MS ? fmtCountdown(left) : fmtWhen(t); ico.innerHTML = CLOCK;
@@ -3113,6 +3138,7 @@ updateCartUI();
       return `<button type="button" class="door" data-day="${n}" aria-label="Case ${n}" style="--dc:${COLORS[i % 3]}">
         <span class="door-inside"><span class="door-reward"></span></span>
         <span class="door-front">
+          <span class="door-preview"></span>
           <span class="door-ico"></span>
           <span class="door-num">${n}</span>
           <span class="door-when"></span>
@@ -3147,7 +3173,7 @@ updateCartUI();
 
   function onDoor(n){
     const st = stateOf(n);
-    if(st === 'sealed'){
+    if(st === 'sealed' || st === 'preview'){
       say("Achète le calendrier pour pouvoir ouvrir les cases.", false);
       const b = $('adventBuyBtn');
       if(b){ b.scrollIntoView({behavior:'smooth', block:'center'}); b.classList.remove('nudge'); void b.offsetWidth; b.classList.add('nudge'); }
