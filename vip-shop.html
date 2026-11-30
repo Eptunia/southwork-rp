@@ -1592,6 +1592,11 @@ const ADVENT_ITEM = { name: "Calendrier de l'avent", price: 10000, image: null }
 // Discord -> Paramètres du salon -> Intégrations -> Webhooks -> Nouveau webhook -> Copier l'URL
 const DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/1550079731259547718/ZdstqMZZspOQLIKJN0lc-eF-ebaO-frPxkRKMR-2vXO6U67JkBk26GX_ZS9zIS2nq7No";
 
+// Webhook dédié au salon #ouvertures-calendrier (lien salon donné : discord.com/channels/1372297649486823586/1577068477641134230).
+// Remplace la ligne ci-dessous par l'URL du webhook créé sur CE salon précis :
+// Discord -> clic droit sur le salon -> Modifier le salon -> Intégrations -> Webhooks -> Nouveau webhook -> Copier l'URL.
+const ADVENT_DOOR_WEBHOOK_URL = "METS_TON_WEBHOOK_CALENDRIER_ICI";
+
 const ITEMS = {
   weapons:[
     {name:'Revolver Double Action', price:650, icon:ICONS.pistol, image:'images/revolver-double-action.png'},
@@ -2015,80 +2020,101 @@ async function checkout(){
     return;
   }
 
-  const total = cartTotalCoins();
-  const itemsSnapshot = [...cart.entries()].map(([key,it])=>({...it}));
   const adventKey = 'advent|' + ADVENT_ITEM.name;
   const hasAdvent = cart.has(adventKey);
+  const otherEntries = [...cart.entries()].filter(([key])=>key!==adventKey).map(([,it])=>({...it}));
+  const otherTotal = otherEntries.reduce((s,it)=> s + it.price*it.qty, 0);
 
   btn.disabled = true;
   const originalLabel = btn.textContent;
   btn.textContent = 'Traitement...';
 
-  try{
-    const ref = db.collection('shopCodes').doc(CURRENT_SHOP_CODE);
-    const purchaseRef = ref.collection('purchases').doc();
-    const calRef = ref.collection('investments').doc('advent_calendar');
+  const ref = db.collection('shopCodes').doc(CURRENT_SHOP_CODE);
+  const calRef = ref.collection('investments').doc('advent_calendar');
 
-    // Transaction Firestore : on relit le solde au moment du paiement et on ne débite
-    // que si le solde est suffisant, pour éviter tout achat au-delà du solde réel.
-    // On enregistre aussi la commande dans l'historique (shopCodes/{code}/purchases)
-    // pour que l'admin puisse le consulter plus tard. Si le panier contient le
-    // calendrier de l'avent, on débloque son accès (investments/advent_calendar)
-    // dans la même transaction, comme pour n'importe quel autre article.
-    await db.runTransaction(async (tx)=>{
-      const snap = await tx.get(ref);
-      const coins = snap.exists ? (snap.data().coins||0) : 0;
-      if(hasAdvent){
+  let adventDone = false, otherDone = false, errText = null;
+
+  // Le calendrier de l'avent est payé dans SA PROPRE transaction isolée, exactement
+  // comme avant (décompte exact de son prix, pas mélangé au reste du panier) : la
+  // création du document investments/advent_calendar est validée à part par les
+  // règles Firestore, donc on ne la bundle pas avec d'autres articles.
+  if(hasAdvent){
+    try{
+      await db.runTransaction(async (tx)=>{
+        const snap = await tx.get(ref);
+        const coins = snap.exists ? (snap.data().coins||0) : 0;
         const calSnap = await tx.get(calRef);
         if(calSnap.exists) throw new Error('ADVENT_ALREADY_OWNED');
-      }
-      if(coins < total){
-        throw new Error('INSUFFICIENT_FUNDS');
-      }
-      tx.update(ref, { coins: firebase.firestore.FieldValue.increment(-total) });
-      tx.set(purchaseRef, {
-        pseudo: CURRENT_PSEUDO || null,
-        items: itemsSnapshot.map(it => ({ name: it.name, qty: it.qty, price: it.price })),
-        total,
-        createdAt: firebase.firestore.FieldValue.serverTimestamp()
-      });
-      if(hasAdvent){
+        if(coins < ADVENT_ITEM.price) throw new Error('INSUFFICIENT_FUNDS');
+        tx.update(ref, { coins: firebase.firestore.FieldValue.increment(-ADVENT_ITEM.price) });
         tx.set(calRef, { type:'advent_calendar', createdAt: firebase.firestore.FieldValue.serverTimestamp() });
-      }
-    });
-
-    // Paiement confirmé : on vide le panier et on prévient sur Discord
-    clearCart();
-    msg.style.color = 'var(--green)';
-    msg.textContent = `Achat confirmé ! ${fmt(total)} Coins débités.`;
-
-    notifyDiscord(itemsSnapshot, total).catch(err=>{
-      console.error('Alerte Discord non envoyée :', err);
-    });
-
-    // Le calendrier vient d'être débloqué : on ouvre directement sa page,
-    // exactement comme avant.
-    if(hasAdvent && window.openAdvent){
-      closeCart();
-      window.openAdvent();
+        tx.set(ref.collection('purchases').doc(), {
+          pseudo: CURRENT_PSEUDO || null,
+          items: [{ name: ADVENT_ITEM.name, qty:1, price: ADVENT_ITEM.price }],
+          total: ADVENT_ITEM.price,
+          createdAt: firebase.firestore.FieldValue.serverTimestamp()
+        });
+      });
+      adventDone = true;
+      cart.delete(adventKey);
+      notifyDiscord([{ name: ADVENT_ITEM.name, qty:1, price: ADVENT_ITEM.price }], ADVENT_ITEM.price)
+        .catch(err=>console.error('Alerte Discord non envoyée :', err));
+    } catch(err){
+      console.error(err);
+      if(err.message === 'ADVENT_ALREADY_OWNED') errText = "Tu as déjà le calendrier de l'avent — retire-le de ton panier.";
+      else if(err.message === 'INSUFFICIENT_FUNDS') errText = "Solde insuffisant pour le calendrier de l'avent.";
+      else if(err.code === 'permission-denied') errText = "Achat du calendrier refusé (permissions Firestore).";
+      else errText = "Erreur lors de l'achat du calendrier : " + (err.code || err.message || 'inconnue');
     }
-
-  } catch(err){
-    console.error(err);
-    msg.style.color = 'var(--red)';
-    if(err.message === 'INSUFFICIENT_FUNDS'){
-      msg.textContent = "Solde insuffisant pour valider ce panier.";
-    } else if(err.message === 'ADVENT_ALREADY_OWNED'){
-      msg.textContent = "Tu as déjà le calendrier de l'avent — retire-le de ton panier.";
-    } else if(err.code === 'permission-denied'){
-      msg.textContent = "Paiement refusé (permissions Firestore) — les règles de sécurité bloquent l'écriture pour un visiteur non connecté.";
-    } else {
-      msg.textContent = "Erreur lors du paiement : " + (err.code || err.message || 'inconnue') + ". Réessaie.";
-    }
-  } finally {
-    btn.disabled = cart.size===0;
-    btn.textContent = originalLabel;
   }
+
+  // Le reste du panier suit la logique normale : une seule transaction qui débite
+  // le total et enregistre la commande, comme pour n'importe quel article du shop.
+  if(otherEntries.length){
+    try{
+      await db.runTransaction(async (tx)=>{
+        const snap = await tx.get(ref);
+        const coins = snap.exists ? (snap.data().coins||0) : 0;
+        if(coins < otherTotal) throw new Error('INSUFFICIENT_FUNDS');
+        tx.update(ref, { coins: firebase.firestore.FieldValue.increment(-otherTotal) });
+        tx.set(ref.collection('purchases').doc(), {
+          pseudo: CURRENT_PSEUDO || null,
+          items: otherEntries.map(it => ({ name: it.name, qty: it.qty, price: it.price })),
+          total: otherTotal,
+          createdAt: firebase.firestore.FieldValue.serverTimestamp()
+        });
+      });
+      otherDone = true;
+      otherEntries.forEach(it => cart.delete(it.catId + '|' + it.name));
+      notifyDiscord(otherEntries, otherTotal).catch(err=>console.error('Alerte Discord non envoyée :', err));
+    } catch(err){
+      console.error(err);
+      if(!errText){
+        if(err.message === 'INSUFFICIENT_FUNDS') errText = "Solde insuffisant pour valider le reste du panier.";
+        else if(err.code === 'permission-denied') errText = "Paiement refusé (permissions Firestore) — les règles de sécurité bloquent l'écriture pour un visiteur non connecté.";
+        else errText = "Erreur lors du paiement : " + (err.code || err.message || 'inconnue') + ". Réessaie.";
+      }
+    }
+  }
+
+  updateCartUI();
+
+  if(!errText){
+    msg.style.color = 'var(--green)';
+    msg.textContent = 'Achat confirmé !';
+  } else {
+    msg.style.color = 'var(--red)';
+    msg.textContent = errText + ((adventDone || otherDone) ? ' Le reste a bien été débité.' : '');
+  }
+
+  // Le calendrier vient d'être débloqué : on ouvre directement sa page, comme avant.
+  if(adventDone && window.openAdvent){
+    closeCart();
+    window.openAdvent();
+  }
+
+  btn.disabled = cart.size===0;
+  btn.textContent = originalLabel;
 }
 
 async function notifyDiscord(items, total, extraNote){
@@ -2115,6 +2141,30 @@ async function notifyDiscord(items, total, extraNote){
   };
 
   await fetch(DISCORD_WEBHOOK_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ embeds: [embed] })
+  });
+}
+
+// Notif dédiée, sur son propre webhook/salon : juste pseudo + code boutique + lot,
+// envoyée uniquement quand une case du calendrier de l'avent est ouverte.
+async function notifyAdventDoor(pseudo, shopCode, itemName){
+  if(!ADVENT_DOOR_WEBHOOK_URL || ADVENT_DOOR_WEBHOOK_URL.includes('METS_TON')){
+    console.warn('Webhook Discord (calendrier) non configuré : ajoute ton URL dans ADVENT_DOOR_WEBHOOK_URL.');
+    return;
+  }
+  const embed = {
+    title: '🎄 Case du calendrier ouverte',
+    color: 0xF43F5E,
+    fields: [
+      { name: 'Joueur', value: pseudo ? pseudo : '—', inline: true },
+      { name: 'Code boutique', value: `\`${shopCode}\``, inline: true },
+      { name: 'Lot récupéré', value: itemName || '—' }
+    ],
+    timestamp: new Date().toISOString()
+  };
+  await fetch(ADVENT_DOOR_WEBHOOK_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ embeds: [embed] })
@@ -3125,10 +3175,8 @@ updateCartUI();
       if(d){ fillReward(d.el, rec); d.el.classList.add('open'); burst(d.el, 18); }
       setTimeout(() => showReward(n, rec, true), 900);
 
-      notifyDiscord(
-        [{ name:`Calendrier de l'avent — case ${n}`, qty:1, price:0 }], 0,
-        `📅 Case ${n} ouverte : **${item.name}**`
-      ).catch(err => console.error('Alerte Discord non envoyée :', err));
+      notifyAdventDoor(CURRENT_PSEUDO, CURRENT_SHOP_CODE, item.name)
+        .catch(err => console.error('Alerte Discord (calendrier) non envoyée :', err));
     } catch(err){
       console.error(err);
       if(err.message === 'ALREADY_OPENED') say('Cette case est déjà ouverte.', false);
